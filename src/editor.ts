@@ -52,7 +52,10 @@ export class ImageAnnotatorModal extends Modal {
   private spaceDown = false;
   private panMode = false;
   private draft: Item | null = null;
-  private drag: { kind: "draw" | "move" | "resize" | "pan"; start: Point; before: Item[]; scrollX: number; scrollY: number; pointer: number } | null = null;
+  private drag: ({ start: Point; pointer: number } & (
+    { kind: "pan"; scrollX: number; scrollY: number } |
+    { kind: "draw" | "move" | "resize"; before: Item[] }
+  )) | null = null;
 
   constructor(app: App, private file: TFile, private embedContext: EmbedContext | null, private host: EditorHost) {
     super(app);
@@ -78,14 +81,17 @@ export class ImageAnnotatorModal extends Modal {
     this.status.setText(tr("正在加载图片…", "Loading image…"));
     this.events.registerDomEvent(this.stage, "pointerdown", this.pointerDown);
     this.events.registerDomEvent(this.stage, "pointermove", this.pointerMove);
-    this.events.registerDomEvent(this.stage, "pointerup", () => this.endDrag(false));
-    this.events.registerDomEvent(this.stage, "pointercancel", () => this.endDrag(true));
+    this.events.registerDomEvent(this.stage, "pointerup", event => { if (this.drag?.pointer === event.pointerId) this.endDrag(false); });
+    const cancelPointer = (event: PointerEvent): void => { if (this.drag?.pointer === event.pointerId) this.endDrag(true); };
+    this.events.registerDomEvent(this.stage, "pointercancel", cancelPointer);
+    this.events.registerDomEvent(this.stage, "lostpointercapture", cancelPointer);
+    this.events.registerDomEvent(this.stage, "contextmenu", event => { event.preventDefault(); event.stopPropagation(); });
     this.events.registerDomEvent(this.canvas, "dblclick", () => { if (this.tool === "select") void this.editSelected(); });
     this.events.registerDomEvent(this.modalEl, "keydown", this.keyDown);
     this.events.registerDomEvent(this.modalEl.ownerDocument, "keyup", event => { if (event.code === "Space") this.setPan(false); });
     this.events.registerDomEvent(this.modalEl.ownerDocument.defaultView!, "blur", () => { this.setPan(false); this.endDrag(true); });
     this.events.registerDomEvent(this.stage, "wheel", event => {
-      if (!(event.ctrlKey || event.metaKey) || !this.ready) return;
+      if (!this.ready || !event.deltaY) return;
       event.preventDefault();
       this.setZoom(this.zoom * (event.deltaY < 0 ? 1.1 : 1 / 1.1), { x: event.clientX, y: event.clientY });
     }, { passive: false });
@@ -259,16 +265,22 @@ export class ImageAnnotatorModal extends Modal {
   }
 
   private pointerDown = (event: PointerEvent): void => {
-    if (!this.ready || this.busy || this.prompting || this.drag || event.button !== 0 && event.button !== 1) return;
-    if (event.target !== this.canvas && !this.spaceDown && !this.panMode && event.button !== 1) return;
+    if (!this.ready || this.busy || this.prompting || this.drag || ![0, 1, 2].includes(event.button)) return;
+    const pan = event.button !== 0 || this.spaceDown || this.panMode;
+    if (!pan && event.target !== this.canvas) return;
     event.preventDefault();
     this.stage.focus();
+    if (pan) {
+      this.drag = { kind: "pan", start: { x: event.clientX, y: event.clientY }, scrollX: this.stage.scrollLeft, scrollY: this.stage.scrollTop, pointer: event.pointerId };
+      this.stage.addClass("is-dragging");
+      this.stage.setPointerCapture(event.pointerId);
+      return;
+    }
     const p = this.point(event), before = clone(this.items);
-    const begin = (kind: "draw" | "move" | "resize" | "pan"): void => {
-      this.drag = { kind, start: kind === "pan" ? { x: event.clientX, y: event.clientY } : p, before, scrollX: this.stage.scrollLeft, scrollY: this.stage.scrollTop, pointer: event.pointerId };
+    const begin = (kind: "draw" | "move" | "resize"): void => {
+      this.drag = { kind, start: p, before, pointer: event.pointerId };
       this.stage.setPointerCapture(event.pointerId);
     };
-    if (this.spaceDown || this.panMode || event.button === 1) { begin("pan"); return; }
     if (this.tool === "select") {
       const selected = this.items[this.selected];
       if (selected) {
@@ -297,11 +309,13 @@ export class ImageAnnotatorModal extends Modal {
   private pointerMove = (event: PointerEvent): void => {
     const drag = this.drag;
     if (!drag || drag.pointer !== event.pointerId) return;
-    const p = this.point(event);
     if (drag.kind === "pan") {
       this.stage.scrollLeft = drag.scrollX - event.clientX + drag.start.x;
       this.stage.scrollTop = drag.scrollY - event.clientY + drag.start.y;
-    } else if (drag.kind === "draw" && this.draft) {
+      return;
+    }
+    const p = this.point(event);
+    if (drag.kind === "draw" && this.draft) {
       if (this.draft.type === "pen") {
         const previous = this.draft.points[this.draft.points.length - 1];
         if (Math.hypot(p.x - previous.x, p.y - previous.y) > 0.7 / this.zoom && this.draft.points.length < 100000) this.draft.points.push(p);
@@ -326,6 +340,7 @@ export class ImageAnnotatorModal extends Modal {
     if (!drag) return;
     this.drag = null;
     if (this.stage.hasPointerCapture(drag.pointer)) this.stage.releasePointerCapture(drag.pointer);
+    if (drag.kind === "pan") { this.stage.toggleClass("is-dragging", false); return; }
     if (cancel) this.items = drag.before;
     else if (this.draft) {
       const first = this.draft.points[0], last = this.draft.points[this.draft.points.length - 1];
@@ -333,7 +348,7 @@ export class ImageAnnotatorModal extends Modal {
       if (valid) this.items.push(this.draft);
     }
     this.draft = null;
-    if (!cancel && drag.kind !== "pan") this.commit(drag.before);
+    if (!cancel) this.commit(drag.before);
     this.refresh();
   }
 

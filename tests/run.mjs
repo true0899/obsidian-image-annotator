@@ -218,6 +218,62 @@ try {
     assert.deepEqual(await items(), before);
     await page.getByRole("button", { name: "拖动画布", exact: true }).click();
   });
+  await test("Wheel zooms around the pointer without modifiers", async () => {
+    const stage = await page.locator(".vf-ia-stage").boundingBox();
+    const x = Math.round(stage.x + stage.width * 0.42), y = Math.round(stage.y + stage.height * 0.45);
+    const view = () => page.evaluate(({ x, y }) => {
+      const { left, top, width, height } = editor.canvas.getBoundingClientRect();
+      return { zoom: editor.zoom, x: (x - left) * editor.canvas.width / width, y: (y - top) * editor.canvas.height / height };
+    }, { x, y });
+    const before = await view();
+    await page.mouse.move(x, y);
+    await page.mouse.wheel(0, -120);
+    await page.waitForFunction(zoom => editor.zoom > zoom, before.zoom);
+    const after = await view();
+    assert.ok(Math.abs(after.x - before.x) < 2 && Math.abs(after.y - before.y) < 2);
+    await page.mouse.wheel(0, 120);
+    await page.waitForFunction(zoom => editor.zoom < zoom, after.zoom);
+    assert.ok(Math.abs((await view()).zoom - before.zoom) < 0.001);
+  });
+  await test("Right-drag pans without opening a menu or changing annotations", async () => {
+    const { annotations, history } = await page.evaluate(() => ({ annotations: editor.items, history: editor.past.length }));
+    const stage = page.locator(".vf-ia-stage");
+    const box = await stage.boundingBox();
+    const x = box.x + box.width / 2, y = box.y + box.height / 2;
+    const scroll = () => stage.evaluate(el => ({ x: el.scrollLeft, y: el.scrollTop }));
+    const before = await scroll();
+    await page.mouse.move(x, y); await page.mouse.down({ button: "right" });
+    assert.equal(await stage.evaluate(el => el.classList.contains("is-dragging")), true);
+    await page.mouse.move(x - 60, y - 40, { steps: 5 }); await page.mouse.up({ button: "right" });
+    const after = await scroll();
+    assert.ok(after.x > before.x && after.y > before.y);
+    assert.equal(await stage.evaluate(el => el.classList.contains("is-dragging")), false);
+    assert.equal(await stage.evaluate(el => !el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }))), true);
+    assert.deepEqual(await items(), annotations);
+    assert.equal(await page.evaluate(() => editor.past.length), history);
+  });
+  await test("Desktop modal can shrink and grow while fit zoom follows its size", async () => {
+    const modal = page.locator(".vf-image-annotator-modal");
+    const fit = page.getByRole("button", { name: "适应窗口", exact: true });
+    const resize = async (dx, dy) => {
+      const box = await modal.boundingBox();
+      const x = box.x + box.width - 5, y = box.y + box.height - 5;
+      await page.mouse.move(x, y); await page.mouse.down();
+      await page.mouse.move(x + dx, y + dy, { steps: 5 }); await page.mouse.up();
+      return modal.boundingBox();
+    };
+    await fit.click();
+    const before = await modal.boundingBox();
+    const zoom = await page.evaluate(() => editor.zoom);
+    const smaller = await resize(-400, -320);
+    assert.ok(smaller.width < before.width && smaller.height < before.height);
+    await page.waitForFunction(zoom => editor.zoom < zoom && editor.fitted, zoom);
+    const fitted = await page.evaluate(() => editor.zoom);
+    const larger = await resize(200, 160);
+    assert.ok(larger.width > smaller.width && larger.height > smaller.height);
+    await page.waitForFunction(zoom => editor.zoom > zoom && editor.fitted, fitted);
+    await modal.evaluate(el => { el.style.removeProperty("width"); el.style.removeProperty("height"); });
+  });
   await test("Desktop and mobile controls fit without page overflow", async () => {
     for (const viewport of [{ width: 390, height: 844 }, { width: 320, height: 568 }, { width: 844, height: 390 }]) {
       await page.setViewportSize(viewport); await page.getByRole("button", { name: "适应窗口", exact: true }).click();

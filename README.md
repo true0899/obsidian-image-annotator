@@ -35,8 +35,10 @@ files, and installing both will make them overwrite each other's data.
 - Select, move, resize, recolor, and delete individual annotations. Double-click
   text or a numbered marker with the select tool to edit its content.
 - Remember the last color, line width, and text size; pick from six color swatches.
-- Zoom, fit to window, view at actual size, and pan with Space-drag or the middle
-  mouse button, or use the hand button on touchscreens. Ctrl/Cmd+wheel zooms around the pointer.
+- Drag the bottom-right corner to resize the annotation window on desktop.
+- Scroll over the canvas to zoom around the pointer, or use Fit to window or Actual size.
+  When zoomed in, pan by holding the right or middle mouse button or Space while dragging.
+  On touchscreens, use the hand button.
 - Undo and redo annotation changes.
 - Save a PNG and editable annotation data beside the source image, then reopen
   the PNG to continue editing individual annotations.
