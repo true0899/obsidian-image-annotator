@@ -18,6 +18,11 @@ export function installDom() {
 }
 export const getLanguage = () => window.language ?? "zh";
 export const normalizePath = path => path.replace(/\\/g, "/").replace(/\/{2,}/g, "/");
+export const getFrontMatterInfo = text => {
+  const match = /^---\r?\n[\s\S]*?^---(?:\r?\n|$)/m.exec(text);
+  return { contentStart: match?.index === 0 ? match[0].length : 0 };
+};
+export const parseLinktext = text => ({ path: text.split("#", 1)[0] });
 export function setIcon(el, name) {
   const key = name.split("-").map(word => word[0].toUpperCase() + word.slice(1)).join("");
   if (!icons[key]) throw new Error(`Unknown icon: ${name}`);
@@ -74,14 +79,15 @@ export function createApp() {
   const emit = (event, ...args) => (listeners.get(event) ?? []).forEach(fn => fn(...args));
   const on = (event, callback) => { const list = listeners.get(event) ?? []; list.push(callback); listeners.set(event, list); return () => { list.splice(list.indexOf(callback), 1); }; };
   app.vault = {
-    fail: null, writes: 0,
+    fail: null, writes: 0, trashed: new Map(),
     getAbstractFileByPath: path => entries.get(path)?.file ?? null,
     getFiles: () => [...entries.values()].map(entry => entry.file),
     async create(path, value) { return this.createBinary(path, new TextEncoder().encode(value).buffer); },
     async createBinary(path, bytes) {
       if (entries.has(path)) throw new Error("Path exists");
       if (this.fail === "createBinary" && path.endsWith(".png")) { this.fail = null; throw new Error("Injected image write failure"); }
-      const file = new TFile(path); entries.set(path, { file, bytes: bytes.slice(0) }); this.writes++; return file;
+      const file = new TFile(path); file.stat = { ctime: this.writes, mtime: this.writes, size: bytes.byteLength };
+      entries.set(path, { file, bytes: bytes.slice(0) }); this.writes++; return file;
     },
     async read(file) { return new TextDecoder().decode(await this.readBinary(file)); },
     async readBinary(file) { if (!entries.has(file.path)) throw new Error("File missing"); return entries.get(file.path).bytes.slice(0); },
@@ -90,15 +96,17 @@ export function createApp() {
     async modifyBinary(file, bytes) {
       if (this.fail === "modifyBinary" && file.path.endsWith(".png")) { this.fail = null; throw new Error("Injected update failure"); }
       entries.get(file.path).bytes = bytes.slice(0); this.writes++;
+      file.stat = { ...file.stat, mtime: this.writes, size: bytes.byteLength };
     },
     async process(file, callback) { await this.modify(file, callback(await this.read(file))); },
-    async trash(file) { entries.delete(file.path); },
+    async trash(file, system) { this.trashed.set(file.path, { bytes: await this.readBinary(file), system }); entries.delete(file.path); },
     async rename(file, destination) { if (entries.has(destination)) throw new Error("Path exists"); const old = file.path, entry = entries.get(old); entries.delete(old); file.path = destination; entries.set(destination, entry); emit("rename", file, old); },
     on
   };
   app.fileManager = { trashFile: file => app.vault.trash(file) };
 app.workspace = { trigger: emit, getActiveFile: () => app.activeFile ?? null, getLeavesOfType: () => [], on };
   app.metadataCache = {
+    resolvedLinks: {},
     fileToLinktext: file => file.path,
     getFirstLinkpathDest(link) {
       let clean = link; try { clean = decodeURIComponent(link); } catch {}
@@ -106,7 +114,7 @@ app.workspace = { trigger: emit, getActiveFile: () => app.activeFile ?? null, ge
     },
     getFileCache(note) {
       const raw = new TextDecoder().decode(entries.get(note.path)?.bytes ?? new Uint8Array());
-      return { embeds: [...raw.matchAll(/!\[\[([^\]|]+)(?:\|[^\]]*)?\]\]|!\[[^\]]*\]\(([^\s)]+)\)/g)].map(match => ({
+      return { embeds: [...raw.matchAll(/!\[\[([^\]|]+)(?:\|[^\]]*)?\]\]|!\[[^\]]*\]\(([^\s)]+)(?:\s+"[^"]*")?\)/g)].map(match => ({
         link: match[1] ?? match[2], original: match[0], position: { start: { offset: match.index, line: raw.slice(0, match.index).split("\n").length - 1 }, end: { offset: match.index + match[0].length } }
       })) };
     }

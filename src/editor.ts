@@ -1,14 +1,15 @@
 import { App, Component, Modal, Notice, TFile, normalizePath } from "obsidian";
 import { bounds, clamp, clone, defaults, drawItem, hitTest, Item, moveItem, Point, Preferences, Tool } from "./model";
 import { hash, imageData, readDocument, SIDECAR, writeDocument } from "./storage";
-import { chooseEmbeds, EmbedContext, EmbedReference, replaceEmbeds } from "./embeds";
+
 import { confirmDiscard, iconButton, promptValue, tr } from "./ui";
 
 export interface EditorHost {
   preferences: Preferences;
   remember(value: Preferences): void;
   savingPaths: Set<string>;
-  refreshMarkdownImages(note: TFile, source: TFile, target: TFile, outputHash: string, refs: EmbedReference[]): void;
+  refreshMarkdownImages(note: TFile, file: TFile, outputHash: string): void;
+  trashOriginal(file: TFile, path: string, expectedHash: string, replaced?: { note: TFile; text: string }): Promise<boolean>;
 }
 
 export class ImageAnnotatorModal extends Modal {
@@ -57,7 +58,7 @@ export class ImageAnnotatorModal extends Modal {
     { kind: "draw" | "move" | "resize"; before: Item[] }
   )) | null = null;
 
-  constructor(app: App, private file: TFile, private embedContext: EmbedContext | null, private host: EditorHost) {
+  constructor(app: App, private file: TFile, private note: TFile | null, private host: EditorHost, private replaceNoteImage?: (file: TFile, outputHash: string) => Promise<string | null>) {
     super(app);
     this.prefs = { ...host.preferences };
     this.initialPath = file.path;
@@ -479,25 +480,41 @@ export class ImageAnnotatorModal extends Modal {
     let lockedPath = "";
     try {
       if (this.file.path !== this.initialPath) throw new Error("Image moved while editing; reopen it before saving");
+      const original = this.file, originalPath = this.initialPath, originalHash = this.originalHash;
       const targetPath = this.outputPath();
-      const source = this.file;
+      const updatesExisting = targetPath === originalPath;
       if (this.host.savingPaths.has(targetPath)) throw new Error("Another editor is saving this image");
       this.host.savingPaths.add(targetPath); lockedPath = targetPath;
-      const refs = targetPath !== this.file.path ? await chooseEmbeds(this.app, this.embedContext, this.file) : [];
+
       const bytes = await (await this.png()).arrayBuffer();
       const outputHash = await hash(bytes);
-      const target = await writeDocument(this.app, targetPath, bytes, { version: 1, baseImage: this.baseImage, sourcePath: this.sourcePath, outputHash, items: clone(this.items) }, targetPath === this.file.path ? this.originalHash : null);
+      const target = await writeDocument(this.app, targetPath, bytes, { version: 1, baseImage: this.baseImage, sourcePath: this.sourcePath, outputHash, items: clone(this.items) }, updatesExisting ? this.originalHash : null);
       this.savedState = JSON.stringify(this.items);
       this.file = target; this.initialPath = target.path; this.originalHash = outputHash;
-      let referencesReplaced = target.path === source.path;
-      if (refs.length && this.embedContext) {
-        try {
-          await replaceEmbeds(this.app, this.embedContext.note, target, refs);
-          referencesReplaced = true;
-        } catch (error) { console.error("Image Annotator Plus: reference replacement failed", error); new Notice(tr("图片已保存，但引用未替换：笔记已变化或引用格式不支持。", "Image saved, but embeds were not replaced: the note changed or its syntax is unsupported.")); }
+      let updatedNote = true;
+      let replaced: { note: TFile; text: string } | undefined;
+      try {
+        if (this.note && updatesExisting) this.host.refreshMarkdownImages(this.note, target, outputHash);
+        else if (this.note && this.replaceNoteImage) {
+          const text = await this.replaceNoteImage(target, outputHash);
+          if (text !== null) replaced = { note: this.note, text };
+        }
+      } catch (error) {
+        updatedNote = false;
+        console.warn("Image Annotator Plus: could not update note image", error);
       }
-      if (this.embedContext && referencesReplaced) this.host.refreshMarkdownImages(this.embedContext.note, source, target, outputHash, refs);
-      new Notice(`${tr("已保存", "Saved")}: ${target.path}`);
+      let message = tr("已保存", "Saved");
+      if (!updatedNote) message = tr("图片已保存，但未能更新笔记中的图片；原图已保留", "Image saved, but the note image could not be updated; original kept");
+      else if (!updatesExisting) {
+        let trashed = false;
+        try { trashed = await this.host.trashOriginal(original, originalPath, originalHash, replaced); }
+        catch (error) { console.warn("Image Annotator Plus: could not trash original image", error); }
+        message = replaced
+          ? tr("已保存并更新笔记图片", "Saved and updated the image in the note")
+          : tr("已保存", "Saved");
+        message += trashed ? tr("；原图已移到废纸篓", "; original moved to trash") : tr("；原图已保留", "; original kept");
+      }
+      new Notice(`${message}: ${target.path}`);
       this.closed = true; super.close();
     } catch (error) {
       console.error("Image Annotator Plus: save failed", error);

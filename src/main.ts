@@ -1,14 +1,18 @@
 import { Menu, MenuPositionDef, Notice, Plugin, TFile, normalizePath } from "obsidian";
-import type { View } from "obsidian";
+import type { MarkdownView, View } from "obsidian";
 import { ImageAnnotatorModal } from "./editor";
-import { EmbedContext, EmbedReference } from "./embeds";
+import { captureEmbed, replaceEmbed } from "./embeds";
 import { defaults, preferences, Preferences } from "./model";
-import { SIDECAR } from "./storage";
+import { hash, SIDECAR } from "./storage";
 import { tr } from "./ui";
 
 const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "webp", "gif", "bmp"]);
 function isImageFile(file: TFile): boolean { return IMAGE_EXTENSIONS.has(file.extension.toLowerCase()); }
-function isMarkdownFileView(view: View): view is View & { file: TFile | null } {
+const NOTE_VIEW = ".markdown-preview-view, .markdown-source-view";
+type NoteImageContext = { note: TFile; replace: (target: TFile, outputHash: string) => Promise<string | null> };
+type ImageMenuContext = { file: TFile; noteImage?: NoteImageContext };
+
+function isMarkdownFileView(view: View): view is MarkdownView {
   return view.getViewType() === "markdown" && "file" in view && view.file instanceof TFile;
 }
 
@@ -16,9 +20,9 @@ export default class ImageAnnotatorPlugin extends Plugin {
   preferences: Preferences = { ...defaults };
   savingPaths = new Set<string>();
   private preferenceWrite: Promise<void> = Promise.resolve();
-  private readonly imageMenuContexts = new WeakMap<MouseEvent, { file: TFile; image: HTMLImageElement }>();
+  private readonly imageMenuContexts = new WeakMap<MouseEvent, ImageMenuContext>();
   private readonly augmentedMenus = new WeakSet<Menu>();
-  private activeImageContext: { file: TFile; image: HTMLImageElement } | null = null;
+  private activeImageContext: ImageMenuContext | null = null;
   private menuIntegrationActive = true;
 
   async onload(): Promise<void> {
@@ -26,16 +30,19 @@ export default class ImageAnnotatorPlugin extends Plugin {
     this.preferences = preferences((data as { preferences?: unknown } | null)?.preferences);
     this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
       if (!(file instanceof TFile) || !isImageFile(file)) return;
-      const image = this.activeImageContext?.file === file ? this.activeImageContext.image : undefined;
-      this.addAnnotateItem(menu, file, image);
+      this.addAnnotateItem(menu, file, this.activeImageContext?.file.path === file.path ? this.activeImageContext.noteImage : undefined);
     }));
     this.registerDomEvent(document, "contextmenu", event => {
       this.activeImageContext = null;
       const image = this.resolveImageElement(event.target);
-      if (!image || !image.closest(".markdown-preview-view, .markdown-source-view")) return;
-      const file = this.resolveImageFile(image);
+      if (!image || !image.closest(NOTE_VIEW)) return;
+      const view = this.imageView(image);
+      const file = this.resolveImageFile(image, view?.file?.path);
       if (!file) return;
-      const context = { file, image };
+      // Live preview can unmount the clicked widget before the menu action runs.
+      const note = view?.file;
+      const noteImage = view && note ? { note, replace: this.noteImageReplacement(file, note, image, view) } : undefined;
+      const context = { file, noteImage };
       this.imageMenuContexts.set(event, context);
       this.activeImageContext = context;
       // Position-only menus can be matched during this event, never by a timer.
@@ -73,51 +80,107 @@ export default class ImageAnnotatorPlugin extends Plugin {
     });
   }
 
-  private openAnnotator(file: TFile, image?: HTMLImageElement): ImageAnnotatorModal {
-    const note = this.app.workspace.getActiveFile();
-    const context: EmbedContext | null = note?.extension === "md" ? { note } : null;
-    if (context && image) {
-      const container = image.closest(".markdown-preview-view, .markdown-source-view");
-      const images = container ? Array.from(container.querySelectorAll<HTMLImageElement>("img")).filter(candidate => this.resolveImageFile(candidate)?.path === file.path) : [];
-      const embeds = (this.app.metadataCache.getFileCache(context.note)?.embeds ?? []).filter(embed => this.app.metadataCache.getFirstLinkpathDest(embed.link, context.note.path)?.path === file.path);
-      const index = images.indexOf(image);
-      if (index >= 0 && embeds.length === images.length) context.preferredIndex = index;
+  private imageView(image: HTMLImageElement): MarkdownView | null {
+    for (const { view } of this.app.workspace.getLeavesOfType("markdown")) {
+      if (isMarkdownFileView(view) && view.containerEl.contains(image)) return view;
     }
-    const modal = new ImageAnnotatorModal(this.app, file, context, this);
+    return null;
+  }
+
+  private sourceView(note: TFile): MarkdownView | undefined {
+    return this.app.workspace.getLeavesOfType("markdown").map(leaf => leaf.view)
+      .find((view): view is MarkdownView => isMarkdownFileView(view) && view.file === note && view.getMode() === "source");
+  }
+
+  private openAnnotator(file: TFile, noteImage?: NoteImageContext): ImageAnnotatorModal {
+    const active = noteImage?.note ?? this.app.workspace.getActiveFile();
+    const note = active?.extension === "md" ? active : null;
+    const replace = noteImage?.replace ?? (note ? this.noteImageReplacement(file, note) : undefined);
+    const modal = new ImageAnnotatorModal(this.app, file, note, this, replace);
     modal.open();
     return modal;
   }
 
-  refreshMarkdownImages(note: TFile, source: TFile, target: TFile, outputHash: string, refs: EmbedReference[]): void {
-    const resource = this.app.vault.getResourcePath(target);
-    const separator = resource.includes("?") ? "&" : "?";
-    const refreshedSource = `${resource}${separator}annotator=${outputHash}`;
-    const indexes = new Set(refs.map(ref => ref.index));
+  private noteImageReplacement(file: TFile, note: TFile, image?: HTMLImageElement, view?: MarkdownView): NoteImageContext["replace"] {
+    const sourceView = view?.getMode() === "source" ? view : this.sourceView(note);
+    const editor = sourceView?.editor;
+    const root = image?.closest(NOTE_VIEW);
+    const images = Array.from(root?.querySelectorAll<HTMLImageElement>("img") ?? [])
+      .filter(item => item.closest(NOTE_VIEW) === root && !item.closest(".markdown-embed") && this.resolveImageFile(item, note.path)?.path === file.path);
+    const selection = image ? { index: images.indexOf(image), renderedCount: images.length } : undefined;
+    const snapshot = captureEmbed(this.app, note, file, selection, editor)
+      .then(value => ({ value, error: null }), (cause: unknown) => ({ value: null, error: cause instanceof Error ? cause : new Error("Could not locate the note image") }));
+    return async (target, outputHash) => {
+      const saved = await snapshot;
+      if (saved.error) throw saved.error;
+      if (!saved.value && !selection) return null;
+      if (editor && (sourceView?.file !== note || sourceView.getMode() !== "source" || sourceView.editor !== editor)) throw new Error("The note editor is no longer open");
+      // Avoid writing around unsaved edits in another pane of the same note.
+      const editView = sourceView ?? this.sourceView(note);
+      const text = await replaceEmbed(this.app, note, target, saved.value, editView?.editor);
+      if (editView) {
+        if (editView.file !== note) throw new Error("The note editor changed before saving");
+        await editView.save();
+      }
+      if (image && view?.file === note && view.containerEl.contains(image) && this.resolveImageFile(image, note.path)?.path === file.path) {
+        image.setAttribute("data-path", target.path);
+        image.src = this.refreshedSource(target, outputHash);
+      } else if (!selection) {
+        this.refreshMarkdownImages(note, target, outputHash);
+      }
+      return text;
+    };
+  }
+
+  async trashOriginal(file: TFile, path: string, expectedHash: string, replaced?: { note: TFile; text: string }): Promise<boolean> {
+    const { vault, metadataCache, workspace } = this.app;
+    if (vault.getAbstractFileByPath(path) !== file || vault.getAbstractFileByPath(path + SIDECAR)) return false;
+    const { mtime, size } = file.stat;
+    if (await hash(await vault.readBinary(file)) !== expectedHash) return false;
+
+    const name = file.name.normalize("NFC").toLowerCase();
+    const mentionsOriginal = (text: string): boolean => text
+      .replace(/(?:%[\da-f]{2})+/gi, encoded => { try { return decodeURIComponent(encoded); } catch { return encoded; } })
+      .replace(/\\([!-/:-@[-`{-~])/g, "$1")
+      .normalize("NFC").toLowerCase().includes(name);
+    const notes = vault.getFiles().filter(candidate => ["md", "canvas", "base"].includes(candidate.extension.toLowerCase()));
+    if (replaced && !notes.includes(replaced.note)) return false;
+    // The rewritten note's backlink entry can lag its saved contents.
+    if (notes.some(note => note !== replaced?.note && metadataCache.resolvedLinks[note.path]?.[path] > 0)) return false;
+    for (let i = 0; i < notes.length; i += 16) {
+      const referenced = await Promise.all(notes.slice(i, i + 16).map(async note => {
+        const text = await vault.read(note);
+        return (note === replaced?.note && text !== replaced.text) || mentionsOriginal(text);
+      }));
+      if (referenced.some(Boolean)) return false;
+    }
+    for (const { view } of workspace.getLeavesOfType("markdown")) {
+      if (isMarkdownFileView(view) && view.getMode() === "source" && mentionsOriginal(view.editor.getValue())) return false;
+    }
+    if (file.path !== path || vault.getAbstractFileByPath(path) !== file || file.stat.mtime !== mtime || file.stat.size !== size) return false;
+    // Automatic cleanup must stay recoverable even when manual deletion is permanent.
+    await vault.trash(file, false);
+    return true;
+  }
+
+  private refreshedSource(file: TFile, outputHash: string): string {
+    const resource = this.app.vault.getResourcePath(file);
+    return `${resource}${resource.includes("?") ? "&" : "?"}annotator=${outputHash}`;
+  }
+
+  refreshMarkdownImages(note: TFile, file: TFile, outputHash: string): void {
+    const refreshedSource = this.refreshedSource(file, outputHash);
     for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
       if (!isMarkdownFileView(leaf.view) || leaf.view.file?.path !== note.path) continue;
-      const images = Array.from(leaf.view.containerEl.querySelectorAll<HTMLImageElement>("img"))
-        .filter(image => this.resolveImageFile(image)?.path === source.path);
-      for (const [index, image] of images.entries()) {
-        if (refs.length && !indexes.has(index)) continue;
-        this.refreshImageElement(image, source, target, refreshedSource);
+      for (const image of Array.from(leaf.view.containerEl.querySelectorAll<HTMLImageElement>("img"))) {
+        if (this.resolveImageFile(image, note.path)?.path === file.path) image.src = refreshedSource;
       }
     }
   }
 
-  private refreshImageElement(image: HTMLImageElement, source: TFile, target: TFile, resource: string): void {
-    const wrapper = image.closest(".image-wrapper, .image-embed, .internal-embed");
-    for (const element of [image, wrapper]) {
-      if (!element) continue;
-      for (const attribute of ["data-path", "data-src"]) {
-        if (element.getAttribute(attribute) === source.path) element.setAttribute(attribute, target.path);
-      }
-    }
-    image.src = resource;
-  }
-
-  private addAnnotateItem(menu: Menu, file: TFile, image?: HTMLImageElement): void {
+  private addAnnotateItem(menu: Menu, file: TFile, noteImage?: NoteImageContext): void {
     if (!this.menuIntegrationActive || this.augmentedMenus.has(menu)) return;
-    menu.addItem(item => item.setTitle(tr("标注图片", "Annotate image")).setIcon("square-dashed").onClick(() => this.openAnnotator(file, image)));
+    menu.addItem(item => item.setTitle(tr("标注图片", "Annotate image")).setIcon("square-dashed").onClick(() => this.openAnnotator(file, noteImage)));
     this.augmentedMenus.add(menu);
   }
 
@@ -125,8 +188,8 @@ export default class ImageAnnotatorPlugin extends Plugin {
     // Obsidian has no public image-menu event in Reading View. Wrap only the
     // public presentation methods, preserving the existing menu and its items.
     const contexts = this.imageMenuContexts;
-    const addItem = (menu: Menu, file: TFile, image: HTMLImageElement) => {
-      try { this.addAnnotateItem(menu, file, image); }
+    const addItem = (menu: Menu, context: ImageMenuContext) => {
+      try { this.addAnnotateItem(menu, context.file, context.noteImage); }
       catch (error) { console.error("Image Annotator Plus: could not extend image menu", error); }
     };
     const activeContext = () => this.activeImageContext;
@@ -137,12 +200,12 @@ export default class ImageAnnotatorPlugin extends Plugin {
     const originalPosition = Menu.prototype.showAtPosition;
     const showAtMouseEvent: typeof originalMouse = function(this: Menu, event: MouseEvent) {
       const context = contexts.get(event);
-      if (context) addItem(this, context.file, context.image);
+      if (context) addItem(this, context);
       return originalMouse.call(this, event) as typeof this;
     };
     const showAtPosition: typeof originalPosition = function(this: Menu, position: MenuPositionDef, doc?: Document) {
       const context = activeContext();
-      if (context) addItem(this, context.file, context.image);
+      if (context) addItem(this, context);
       return originalPosition.call(this, position, doc) as typeof this;
     };
     Menu.prototype.showAtMouseEvent = showAtMouseEvent;
@@ -165,10 +228,10 @@ export default class ImageAnnotatorPlugin extends Plugin {
     return this.isImageElement(image) ? image : null;
   }
 
-  private resolveImageFile(image: HTMLImageElement): TFile | null {
+  private resolveImageFile(image: HTMLImageElement, notePath = this.app.workspace.getActiveFile()?.path ?? ""): TFile | null {
     const wrapper = image.closest(".image-wrapper, .image-embed, .internal-embed");
     const path = image.getAttribute("data-path") ?? image.getAttribute("data-src") ?? wrapper?.getAttribute("data-path") ?? wrapper?.getAttribute("data-src") ?? wrapper?.getAttribute("src");
-    const notePath = this.app.workspace.getActiveFile()?.path ?? "";
+
     if (path) {
       const linked = this.app.metadataCache.getFirstLinkpathDest(path, notePath);
       if (linked && isImageFile(linked)) return linked;

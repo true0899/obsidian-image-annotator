@@ -42,13 +42,11 @@ files, and installing both will make them overwrite each other's data.
 - Undo and redo annotation changes.
 - Save a PNG and editable annotation data beside the source image, then reopen
   the PNG to continue editing individual annotations.
-- Refresh the image previews of open notes right after a successful save.
+- When opened from a note, save directly and replace only the selected image embed with the new PNG. Updating an existing annotated PNG refreshes its preview.
 - Copy a flattened PNG to the clipboard where image clipboard access is available.
-- Replace one chosen image embed or all matching embeds in the current note.
 - Confirm before discarding unsaved changes; prevent duplicate and conflicting saves.
 
-The first save leaves the original image untouched and creates
-`<original-name>-annotated.png`. Opening an existing `-annotated.png`
+The first save creates `<original-name>-annotated.png`. Once the new image and any note replacement are saved, the plugin moves the unchanged original to the vault’s recoverable `.trash` folder if it finds no other references. If a reference remains or the original cannot be safely removed, it is kept. Opening an existing `-annotated.png`
 derivative and saving it updates that derivative. Files created by earlier
 versions with the `-标注.png` suffix remain supported and are updated in place.
 
@@ -68,7 +66,7 @@ their pixels cannot be recovered as individual objects.
 1. Right-click a supported image in the file explorer or an image embed.
 2. Select **Annotate image**.
 3. Add annotations and select the save button.
-4. Keep the original embed, replace the selected occurrence, or replace all matches.
+4. The PNG saves without a confirmation dialog. The clicked occurrence displays the new PNG. Without a click location, only a unique reference in the active note is updated. If the embed cannot be safely identified, the PNG is still saved and the note remains unchanged.
 
 Ctrl/Cmd+Z undoes, Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y redoes, Ctrl/Cmd+S saves,
 and Delete removes a selected annotation. Escape prompts before discarding changes.
@@ -120,7 +118,7 @@ npm test
 ```
 
 Build output is written to `dist/`. Browser regression tests cover drawing,
-editing, clipboard pixels, persistence, write failures, reference replacement,
+editing, clipboard pixels, persistence, write failures, prompt-free saving,
 context menus, and desktop/mobile layouts. QA screenshots are written to `work/qa/`.
 
 ## License

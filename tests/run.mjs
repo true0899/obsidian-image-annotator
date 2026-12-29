@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { build } from "esbuild";
 import { chromium } from "playwright";
-import { fromMarkdown } from "mdast-util-from-markdown";
+
 
 const qa = resolve("work/qa");
 await mkdir(qa, { recursive: true });
@@ -26,7 +26,7 @@ page.on("pageerror", error => errors.push(error.message));
 let count = 0;
 async function test(name, run) { await run(); count++; console.log(`PASS ${name}`); }
 const waitReady = () => page.waitForFunction(() => window.editor?.ready);
-async function open(path = "sample.png", refs = false) { await page.evaluate(({ path, refs }) => window.openEditor(path, refs), { path, refs }); await waitReady(); }
+async function open(path = "sample.png", fromNote = false) { await page.evaluate(({ path, fromNote }) => window.openEditor(path, fromNote), { path, fromNote }); await waitReady(); }
 async function draw(tool, start, end) {
   await page.locator(`[data-tool="${tool}"]`).click();
   const box = await page.locator("canvas").boundingBox();
@@ -43,7 +43,8 @@ try {
   await test("Image menus preserve core/Copy Image entries and clean up on unload", async () => {
     assert.equal(await page.evaluate(() => window.checkImageMenus()), true);
   });
-  await open("sample.png", true);
+  await page.evaluate(() => { window.noteImages = openImageFromNote(["sample.png", "sample.png"], 1); });
+  await waitReady();
   await test("All nine tools render and canvas contains source pixels", async () => {
     assert.equal(await page.locator("button[data-tool]").count(), 9);
     assert.equal(await page.evaluate(() => window.editor.ctx.getImageData(1, 1, 1, 1).data[3]), 255);
@@ -123,12 +124,17 @@ try {
   });
   await page.screenshot({ path: `${qa}/desktop.png` });
   const savedItems = await items();
-  await test("Duplicate save guarded; only the chosen occurrence is replaced", async () => {
+  await test("Saving without a prompt replaces only the right-clicked occurrence", async () => {
+    const original = await page.evaluate(async () => api.storage.hash(await app.vault.readBinary(source)));
     await page.evaluate(() => { void editor.save(); void editor.save(); });
-    await page.getByRole("button", { name: "仅替换此处", exact: true }).click();
-    await page.waitForFunction(() => editor.closed);
-    const result = await page.evaluate(async () => ({ note: await app.vault.read(note), outputs: app.vault.getFiles().map(file => file.path), document: JSON.parse(await app.vault.read(app.vault.getAbstractFileByPath("sample-annotated.png.annotator.json"))) }));
-    assert.equal(result.note, "First\n![[sample.png|640]]\nSecond\n![[sample-annotated.png]]\n");
+    await page.waitForFunction(() => editor.closed, undefined, { timeout: 5000 });
+    assert.equal(await page.locator(".modal-container").count(), 0);
+    const result = await page.evaluate(async () => ({ original: await api.storage.hash(await app.vault.readBinary(source)), note: await app.vault.read(note), outputs: app.vault.getFiles().map(file => file.path), document: JSON.parse(await app.vault.read(app.vault.getAbstractFileByPath("sample-annotated.png.annotator.json"))) }));
+    assert.equal(result.original, original);
+    assert.equal(result.note, "First\n![[sample.png|640]]\nSecond\n![[sample-annotated.png|320]]\n");
+    const previews = await page.evaluate(() => { restoreLeaves(); return noteImages.map(image => image.src); });
+    assert.match(previews[0], /sample\.png$/);
+    assert.match(previews[1], /sample-annotated\.png\?annotator=/);
     assert.equal(result.outputs.filter(path => path.endsWith("-annotated.png")).length, 1);
     assert.deepEqual(result.document.items, savedItems);
     assert.match(result.document.baseImage, /^data:image\/png/);
@@ -179,22 +185,176 @@ try {
       return { invalid, mismatch };
     }); assert.deepEqual(result, { invalid: true, mismatch: true });
   });
-  await test("Markdown parser preserves alt text, title, spaces and wiki dimensions", async () => {
-    const result = await page.evaluate(() => [api.embeds.replaceReference('![a [nested] label](<old file.png> "A title")', 'new file(2).png'), api.embeds.replaceReference('![[old.png|640x400]]', 'new.png')]);
-    const parsed = fromMarkdown(result[0]).children[0].children[0];
-    assert.equal(parsed.alt, "a [nested] label"); assert.equal(parsed.url, "new file(2).png"); assert.equal(parsed.title, "A title");
-    assert.equal(result[1], '![[new.png|640x400]]');
-  });
-  await test("All-occurrence replacement and stale-note guard", async () => {
+  await test("Source view replaces the occurrence through the editor, not by writing around it", async () => {
     const result = await page.evaluate(async () => {
-      const a = await app.vault.create("all.md", "![[renamed.png|100]]\n![[renamed.png]]");
-      const target = app.vault.getAbstractFileByPath("renamed.png"), refs = await api.embeds.references(app, a, target);
-      await api.embeds.replaceEmbeds(app, a, { path: "new.png" }, refs);
-      const replaced = await app.vault.read(a);
-      await app.vault.modify(a, "Other edits\n" + replaced);
-      let blocked = false; try { await api.embeds.replaceEmbeds(app, a, target, refs); } catch { blocked = true; }
-      return { replaced, blocked };
-    }); assert.equal(result.replaced, "![[new.png|100]]\n![[new.png]]"); assert.equal(result.blocked, true);
+      const bytes = await app.vault.readBinary(app.vault.getAbstractFileByPath("renamed.png"));
+      await app.vault.createBinary("live.png", bytes);
+      const text = '![Caption](live.png "Title")';
+      await app.vault.modify(note, text);
+      let buffer = text;
+      const sourceEditor = {
+        getValue: () => buffer,
+        offsetToPos: offset => ({ line: 0, ch: offset }),
+        replaceRange: (value, from, to) => { buffer = buffer.slice(0, from.ch) + value + buffer.slice(to.ch); }
+      };
+      openImageFromNote(["live.png"], 0, "source", sourceEditor);
+      window.noteBuffer = sourceEditor.getValue;
+      return text;
+    });
+    await waitReady();
+    const saved = await page.evaluate(async () => {
+      const trash = app.vault.trash.bind(app.vault);
+      let noteAtTrash;
+      app.vault.trash = async (file, system) => {
+        noteAtTrash = await app.vault.read(note);
+        await trash(file, system);
+      };
+      app.metadataCache.resolvedLinks[note.path] = { "live.png": 1 }; // The backlink index may still show the old note.
+      try {
+        await editor.save();
+        return { note: await app.vault.read(note), noteAtTrash, buffer: noteBuffer(), png: app.vault.getAbstractFileByPath("live-annotated.png")?.path,
+          original: !!app.vault.getAbstractFileByPath("live.png"), localTrash: app.vault.trashed.get("live.png")?.system === false };
+      } finally {
+        delete app.metadataCache.resolvedLinks[note.path];
+        app.vault.trash = trash;
+        restoreLeaves();
+      }
+    });
+    assert.notEqual(saved.note, result);
+    assert.equal(saved.note, '![Caption](live-annotated.png "Title")');
+    assert.equal(saved.buffer, saved.note);
+    assert.equal(saved.noteAtTrash, saved.note);
+    assert.equal(saved.png, "live-annotated.png");
+    assert.equal(saved.original, false);
+    assert.equal(saved.localTrash, true);
+  });
+  await test("New live-preview embeds are replaced before the note index catches up", async () => {
+    const next = await page.evaluate(async () => {
+      await app.vault.createBinary("new-paste.png", await app.vault.readBinary(app.vault.getAbstractFileByPath("renamed.png")));
+      const before = '---\nexample: "![[new-paste.png]]"\n---\n`![[new-paste.png]]`\n\n';
+      await app.vault.modify(note, before);
+      let buffer = before + '![[new-paste.png|800]]';
+      const sourceEditor = {
+        getValue: () => buffer,
+        offsetToPos: ch => ({ line: 0, ch }),
+        replaceRange: (value, from, to) => { buffer = buffer.slice(0, from.ch) + value + buffer.slice(to.ch); }
+      };
+      const getCache = app.metadataCache.getFileCache;
+      app.metadataCache.getFileCache = () => null;
+      try { openImageFromNote(["new-paste.png"], 0, "source", sourceEditor, true); }
+      finally { app.metadataCache.getFileCache = getCache; }
+      return before + '![[new-paste-annotated.png|800]]';
+    });
+    await waitReady();
+    const after = await page.evaluate(async () => {
+      await editor.save();
+      restoreLeaves();
+      return await app.vault.read(note);
+    });
+    assert.equal(after, next);
+    await open("new-paste-annotated.png", true);
+    await draw("rect", [80, 100], [180, 150]);
+    const second = await page.evaluate(async () => {
+      await editor.save();
+      const target = app.vault.getAbstractFileByPath("new-paste-annotated.png.annotator.json");
+      return { text: await app.vault.read(note), annotations: JSON.parse(await app.vault.read(target)).items.length, extraCopy: !!app.vault.getAbstractFileByPath("new-paste-annotated-2.png") };
+    });
+    assert.deepEqual(second, { text: next, annotations: 1, extraCopy: false });
+  });
+  await test("Without a click location, only a unique reference in the active note is updated", async () => {
+    for (const [path, occurrences] of [["unique.png", 1], ["ambiguous.png", 2], ["not-in-note.png", 0]]) {
+      const old = await page.evaluate(async ({ path, occurrences }) => {
+        const original = await app.vault.readBinary(app.vault.getAbstractFileByPath("renamed.png"));
+        await app.vault.createBinary(path, original);
+        const text = ["Current note", ...Array.from({ length: occurrences }, () => `![[${path}|800]]`)].join("\n\n");
+        await app.vault.modify(note, text);
+        const getCache = app.metadataCache.getFileCache;
+        app.metadataCache.getFileCache = () => null;
+        try {
+          openImageFromFileMenu(path);
+          // The active file can change while the annotation window is open.
+          app.activeFile = await app.vault.getAbstractFileByPath(path);
+        } finally { app.metadataCache.getFileCache = getCache; }
+        return text;
+      }, { path, occurrences });
+      await waitReady();
+      const result = await page.evaluate(async path => {
+        try {
+          await editor.save();
+          return { text: await app.vault.read(note), original: !!app.vault.getAbstractFileByPath(path), notice: notices.at(-1) };
+        } finally { app.activeFile = note; }
+      }, path);
+      assert.equal(result.text, occurrences === 1 ? old.replace(path, "unique-annotated.png") : old);
+      if (occurrences === 1) assert.match(result.notice, /已保存并更新笔记图片/);
+      if (occurrences === 2) {
+        assert.match(result.notice, /图片已保存，但未能更新笔记中的图片/);
+        assert.equal(result.original, true);
+      }
+    }
+  });
+  await test("Uncertain or stale note locations leave the note intact and keep the PNG", async () => {
+    await page.evaluate(async () => {
+      const bytes = await app.vault.readBinary(app.vault.getAbstractFileByPath("renamed.png"));
+      await app.vault.createBinary("stale.png", bytes);
+      await app.vault.modify(note, "![[stale.png]]\n![[stale.png]]");
+      openImageFromNote(["stale.png", "stale.png"], 1);
+    });
+    await waitReady();
+    const result = await page.evaluate(async () => {
+      const text = "![[stale.png]]\n![[stale.png]]\nNew note content";
+      await app.vault.modify(note, text);
+      await editor.save();
+      restoreLeaves();
+      return { note: await app.vault.read(note), text, saved: !!app.vault.getAbstractFileByPath("stale-annotated.png"), original: !!app.vault.getAbstractFileByPath("stale.png"), notice: notices.at(-1) };
+    });
+    assert.equal(result.note, result.text);
+    assert.equal(result.saved, true);
+    assert.equal(result.original, true);
+    assert.match(result.notice, /图片已保存，但未能更新笔记中的图片/);
+  });
+  await test("File explorer saves trash only unreferenced, unchanged originals", async () => {
+    await page.evaluate(async () => {
+      const bytes = await app.vault.readBinary(app.vault.getAbstractFileByPath("renamed.png"));
+      for (const path of ["unused.png", "used in canvas.png", "changed.png", "failed.png"]) await app.vault.createBinary(path, bytes);
+      await app.vault.create("board.canvas", '{"nodes":[{"type":"file","file":"used%20in%20canvas.png"}]}');
+    });
+    for (const [path, shouldTrash] of [["unused.png", true], ["used in canvas.png", false], ["changed.png", false], ["failed.png", false]]) {
+      await open(path);
+      const result = await page.evaluate(async path => {
+        if (path === "changed.png") await app.vault.modifyBinary(app.vault.getAbstractFileByPath(path), new Uint8Array([1, 2]).buffer);
+        if (path === "failed.png") app.vault.fail = "createBinary";
+        await editor.save();
+        if (!editor.closed) editor.close();
+        return { original: !!app.vault.getAbstractFileByPath(path), localTrash: app.vault.trashed.get(path)?.system === false,
+          saved: !!app.vault.getAbstractFileByPath(path.replace(/\.png$/, "-annotated.png")) };
+      }, path);
+      assert.deepEqual(result, { original: !shouldTrash, localTrash: shouldTrash, saved: path !== "failed.png" }, path);
+    }
+  });
+  await test("Saving an existing annotation refreshes its preview without rewriting the note", async () => {
+    await open("renamed.png", true);
+    const result = await page.evaluate(async () => {
+      const text = "![[renamed.png|100]]\n![[sample.png]]";
+      await app.vault.modify(note, text);
+      const file = app.vault.getAbstractFileByPath("renamed.png");
+      const containerEl = document.createElement("div");
+      const preview = containerEl.appendChild(document.createElement("img"));
+      preview.setAttribute("data-path", file.path);
+      preview.src = app.vault.getResourcePath(file);
+      const original = containerEl.appendChild(document.createElement("img"));
+      original.setAttribute("data-path", source.path);
+      original.src = app.vault.getResourcePath(source);
+      const getLeaves = app.workspace.getLeavesOfType;
+      app.workspace.getLeavesOfType = () => [{ view: { file: note, containerEl, getViewType: () => "markdown" } }];
+      try {
+        await editor.save();
+        return { closed: editor.closed, note: await app.vault.read(note), text, preview: preview.src, original: original.src, originalResource: app.vault.getResourcePath(source) };
+      } finally { app.workspace.getLeavesOfType = getLeaves; }
+    });
+    assert.equal(result.closed, true);
+    assert.equal(result.note, result.text);
+    assert.match(result.preview, /renamed\.png\?annotator=[a-f0-9]{64}$/);
+    assert.equal(result.original, result.originalResource);
   });
   await open("renamed.png");
   await test("Zoom and space-drag pan move the scrollable canvas", async () => {

@@ -1,32 +1,58 @@
-import { App, Modal, TFile } from "obsidian";
+import { getFrontMatterInfo, parseLinktext } from "obsidian";
+import type { App, Editor, TFile } from "obsidian";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { toMarkdown } from "mdast-util-to-markdown";
-import type { Image, RootContent } from "mdast";
-import { tr } from "./ui";
+import type { Root, RootContent } from "mdast";
 
-export interface EmbedReference { start: number; end: number; raw: string; line: number; index: number }
-export interface EmbedContext { note: TFile; preferredIndex?: number }
+interface EmbedPosition { start: number; end: number; raw: string }
 
-export async function references(app: App, note: TFile, source: TFile): Promise<EmbedReference[]> {
-  const text = await app.vault.read(note);
-  let index = 0;
-  return (app.metadataCache.getFileCache(note)?.embeds ?? []).flatMap(embed => {
-    const file = app.metadataCache.getFirstLinkpathDest(embed.link, note.path);
-    if (file?.path !== source.path) return [];
-    const occurrence = index++;
-    const start = embed.position.start.offset, end = embed.position.end.offset;
-    const raw = text.slice(start, end);
-    if (raw !== embed.original) return [];
-    return [{ start, end, raw, line: embed.position.start.line + 1, index: occurrence }];
-  });
+function liveEmbedPositions(app: App, note: TFile, source: TFile, text: string): EmbedPosition[] {
+  const positions: EmbedPosition[] = [];
+  const contentStart = getFrontMatterInfo(text).contentStart;
+  const matches = (link: string, markdown = false): boolean => {
+    const { path } = parseLinktext(link);
+    let decoded = path;
+    if (markdown) { try { decoded = decodeURIComponent(path); } catch { /* Keep a literal percent sign. */ } }
+    return app.metadataCache.getFirstLinkpathDest(decoded, note.path)?.path === source.path;
+  };
+  const visit = (node: Root | RootContent): void => {
+    const start = node.position?.start.offset, end = node.position?.end.offset;
+    if (start !== undefined && end !== undefined) {
+      const offset = contentStart + start;
+      const raw = text.slice(offset, contentStart + end);
+      if (node.type === "image" && matches(node.url, true)) positions.push({ start: offset, end: contentStart + end, raw });
+      if (node.type === "text") {
+        // CommonMark leaves Obsidian's wiki embeds in plain text nodes.
+        for (const match of raw.matchAll(/!\[\[([^\]\r\n]+)\]\]/g)) {
+          const start = offset + match.index;
+          const slashes = text.slice(offset, start).match(/\\+$/)?.[0].length ?? 0;
+          const link = match[1].split("|", 1)[0].replace(/\\$/, "").trim();
+          if (slashes % 2 === 0 && matches(link)) positions.push({ start, end: start + match[0].length, raw: match[0] });
+        }
+      }
+    }
+    if ("children" in node) for (const child of node.children) visit(child);
+  };
+  visit(fromMarkdown(text.slice(contentStart)));
+  return positions;
 }
 
-function imageNode(children: RootContent[]): Image | null {
-  for (const node of children) {
-    if (node.type === "image") return node;
-    if ("children" in node) { const found = imageNode(node.children); if (found) return found; }
+export async function captureEmbed(app: App, note: TFile, source: TFile, selection?: { index: number; renderedCount: number }, editor?: Editor): Promise<{ position: EmbedPosition; text: string } | null> {
+  const text = editor?.getValue() ?? await app.vault.read(note);
+  const cached = editor ? [] : (app.metadataCache.getFileCache(note)?.embeds ?? [])
+    .filter(embed => app.metadataCache.getFirstLinkpathDest(parseLinktext(embed.link).path, note.path)?.path === source.path)
+    .map(embed => ({ start: embed.position.start.offset, end: embed.position.end.offset, raw: embed.original }));
+  const positions = liveEmbedPositions(app, note, source, text);
+  if (!selection) {
+    if (positions.length > 1 || cached.length > 1) throw new Error("The note has more than one occurrence of this image");
+    if (positions.length === 0 && cached.length) throw new Error("The note image position could not be verified");
+    return positions[0] ? { position: positions[0], text } : null;
   }
-  return null;
+  const { index, renderedCount } = selection;
+  if (index < 0) return null;
+  const verified = cached.length > 0 && cached.every(({ start, end, raw }) => text.slice(start, end) === raw) ? cached : positions;
+  if (verified.length !== renderedCount || !verified[index]) return null;
+  return { position: verified[index], text };
 }
 
 export function replaceReference(raw: string, link: string): string {
@@ -34,45 +60,30 @@ export function replaceReference(raw: string, link: string): string {
     const pipe = raw.indexOf("|");
     return `![[${link}${pipe >= 0 ? raw.slice(pipe, -2) : ""}]]`;
   }
-  const node = imageNode(fromMarkdown(raw).children);
-  if (!node) throw new Error("Unsupported image reference");
-  return toMarkdown({ ...node, url: link }).trimEnd();
+  const tree = fromMarkdown(raw);
+  const paragraph = tree.children[0];
+  const node = paragraph?.type === "paragraph" && paragraph.children.length === 1 ? paragraph.children[0] : null;
+  if (node?.type !== "image") throw new Error("Unsupported image reference");
+  return toMarkdown({ ...node, url: link.split("/").map(encodeURIComponent).join("/") }).trimEnd();
 }
 
-export async function replaceEmbeds(app: App, note: TFile, target: TFile, refs: EmbedReference[]): Promise<void> {
+export async function replaceEmbed(app: App, note: TFile, target: TFile, snapshot: Awaited<ReturnType<typeof captureEmbed>>, editor?: Editor): Promise<string> {
+  if (!snapshot) throw new Error("Could not identify the selected image reference");
+  const { position: { start, end, raw }, text } = snapshot;
   const link = app.metadataCache.fileToLinktext(target, note.path, true);
-  await app.vault.process(note, text => {
-    for (const ref of refs) if (text.slice(ref.start, ref.end) !== ref.raw) throw new Error("Note changed; image references were not replaced");
-    for (const ref of [...refs].sort((a, b) => b.start - a.start)) text = text.slice(0, ref.start) + replaceReference(ref.raw, link) + text.slice(ref.end);
-    return text;
-  });
-}
-
-class EmbedModal extends Modal {
-  private settled = false;
-  constructor(app: App, private refs: EmbedReference[], private preferred: number | undefined, private resolve: (refs: EmbedReference[]) => void) { super(app); }
-  onOpen(): void {
-    this.setTitle(tr("替换图片引用", "Replace image embed"));
-    const select = this.contentEl.createEl("select", { cls: "vf-ia-reference-select", attr: { "aria-label": tr("引用位置", "Embed location") } });
-    select.createEl("option", { text: tr("选择引用位置", "Choose an occurrence"), value: "" });
-    this.refs.forEach((ref, i) => select.createEl("option", { text: `${tr("第", "Line ")}${ref.line}${tr("行", "")} · ${ref.raw}`, value: String(i) }));
-    if (this.refs.length === 1) select.value = "0";
-    else if (this.preferred !== undefined && this.refs[this.preferred]) select.value = String(this.preferred);
-    const actions = this.contentEl.createDiv({ cls: "vf-ia-dialog-actions" });
-    actions.createEl("button", { text: tr("保留原引用", "Keep original") }).addEventListener("click", () => this.finish([]));
-    const current = actions.createEl("button", { text: tr("仅替换此处", "Replace this occurrence"), cls: "mod-cta" });
-    current.disabled = !select.value;
-    select.addEventListener("change", () => { current.disabled = !select.value; });
-    current.addEventListener("click", () => { if (select.value) this.finish([this.refs[Number(select.value)]]); });
-    if (this.refs.length > 1) actions.createEl("button", { text: tr("替换本笔记全部引用", "Replace all in this note") }).addEventListener("click", () => this.finish(this.refs));
+  const replacement = replaceReference(raw, link);
+  const updated = text.slice(0, start) + replacement + text.slice(end);
+  const check = (current: string): void => {
+    if (current !== text) throw new Error("Note changed while annotating");
+  };
+  if (editor) {
+    check(editor.getValue());
+    editor.replaceRange(replacement, editor.offsetToPos(start), editor.offsetToPos(end));
+  } else {
+    await app.vault.process(note, current => {
+      check(current);
+      return updated;
+    });
   }
-  onClose(): void { if (!this.settled) { this.settled = true; this.resolve([]); } this.contentEl.empty(); }
-  private finish(refs: EmbedReference[]): void { this.settled = true; this.resolve(refs); this.close(); }
-}
-
-export async function chooseEmbeds(app: App, context: EmbedContext | null, source: TFile): Promise<EmbedReference[]> {
-  if (!context) return [];
-  const refs = await references(app, context.note, source);
-  if (!refs.length) return [];
-  return new Promise(resolve => new EmbedModal(app, refs, context.preferredIndex, resolve).open());
+  return updated;
 }
