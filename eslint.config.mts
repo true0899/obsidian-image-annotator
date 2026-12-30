@@ -29,5 +29,12 @@ export default defineConfig(
       }
     }
   },
-  ...obsidianmd.configs.recommended
+  ...obsidianmd.configs.recommended,
+  {
+    // Automatic cleanup intentionally uses local .trash instead of the user's
+    // deletion preference so the original remains recoverable.
+    rules: {
+      "obsidianmd/prefer-file-manager-trash-file": "off"
+    }
+  }
 );

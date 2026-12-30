@@ -436,10 +436,13 @@ export class ImageAnnotatorModal extends Modal {
     });
     this.toolbar.querySelectorAll<HTMLButtonElement>("button[data-color]").forEach(button => button.setAttribute("aria-pressed", String(button.dataset.color === style.color)));
     this.colorInput.value = style.color; this.widthInput.value = String(style.width); this.sizeInput.value = String(Math.round(style.size));
-    this.toolbar.querySelectorAll<HTMLButtonElement | HTMLInputElement>("button, input").forEach(control => { control.disabled = !this.ready || this.busy; });
-    this.undoButton.disabled ||= !this.past.length; this.redoButton.disabled ||= !this.future.length;
-    this.deleteButton.disabled ||= !item; this.editButton.disabled ||= !item || !["text", "number"].includes(item.type);
-    this.copyButton.disabled ||= !navigator.clipboard?.write || typeof ClipboardItem === "undefined";
+    const disabled = !this.ready || this.busy;
+    this.toolbar.querySelectorAll<HTMLButtonElement | HTMLInputElement>("button, input").forEach(control => { control.disabled = disabled; });
+    this.undoButton.disabled = disabled || this.past.length === 0;
+    this.redoButton.disabled = disabled || this.future.length === 0;
+    this.deleteButton.disabled = disabled || !item;
+    this.editButton.disabled = disabled || !item || !["text", "number"].includes(item.type);
+    this.copyButton.disabled = disabled || !navigator.clipboard?.write || typeof ClipboardItem === "undefined";
     this.canvas?.toggleClass("vf-ia-crosshair", this.tool !== "select");
     if (this.ready) this.status.setText(`${this.canvas.width} × ${this.canvas.height} · ${this.items.length} ${tr("个标注", "annotations")}${this.dirty() ? tr(" · 未保存", " · Unsaved") : ""}${this.busy ? tr(" · 正在处理…", " · Working…") : ""}`);
     this.draw();
